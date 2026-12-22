@@ -1,0 +1,81 @@
+record_id,Full Name,email_address,contact_phone,gender,signup_date,Updated By,category,amount,wait_minutes
+REC-001,  Person 1  ,person1@test.net,+1-555-900-0001,male,2024-01-02,Operator_1, electronics ,56.0,6
+REC-002,  Person 2  ,person2@test.net,+1-555-900-0002,  Male ,2024-01-03,Operator_2,,59.0,48
+REC-003,  Person 3  ,person3@test.net,+1-555-900-0003,Female,2024-01-04,Operator_3,Electronics,425.0,36
+REC-004,  Person 4  ,person4@test.net,+1-555-900-0004,male,2024-01-05,Operator_0,Books,310.0,36
+REC-005,,person5@test.net,+1-555-900-0005,Female,2024-01-06,Operator_1, electronics ,353.0,27
+REC-006,  Person 6  ,person6@test.net,+1-555-900-0006,Female,2024-01-07,Operator_2,,457.0,49
+REC-007,  Person 7  ,person7@test.net,+1-555-900-0007,  Male ,2024-01-08,Operator_3,,,4
+REC-008,  Person 8  ,person8@test.net,+1-555-900-0008,Female,2024-01-09,Operator_0,ELECTRONICS,317.0,23
+REC-009,  Person 9  ,person9@test.net,+1-555-900-0009,male,2024-01-10,Operator_1,Books,305.0,14
+REC-010,,person10@test.net,+1-555-900-0010,F,invalid_date,Operator_2,books,346.0,15
+REC-011,  Person 11  ,person11@test.net,+1-555-900-0011,male,2024-01-12,Operator_3,Books,189.0,24
+REC-012,  Person 12  ,person12@test.net,+1-555-900-0012,male,2024-01-13,Operator_0,ELECTRONICS,400.0,37
+REC-013,  Person 13  ,person13@test.net,+1-555-900-0013,F,2024-01-14,Operator_1,books,423.0,55
+REC-014,  Person 14  ,person14@test.net,+1-555-900-0014,,2024-01-15,Operator_2,Books,,40
+REC-015,,person15@test.net,+1-555-900-0015,m,2024-01-16,Operator_3,Books,339.0,2
+REC-016,  Person 16  ,person16@test.net,+1-555-900-0016,,2024-01-17,Operator_0,,485.0,54
+REC-017,  Person 17  ,person17@test.net,+1-555-900-0017,m,2024-01-18,Operator_1, electronics ,146.0,12
+REC-018,  Person 18  ,person18@test.net,+1-555-900-0018,Female,2024-01-19,Operator_2,ELECTRONICS,369.0,59
+REC-019,  Person 19  ,person19@test.net,+1-555-900-0019,Female,2024-01-20,Operator_3, electronics ,189.0,12
+REC-020,,person20@test.net,+1-555-900-0020,F,invalid_date,Operator_0,,299.0,26
+REC-021,  Person 21  ,person21@test.net,+1-555-900-0021,male,2024-01-22,Operator_1,,,41
+REC-022,  Person 22  ,person22@test.net,+1-555-900-0022,male,2024-01-23,Operator_2,,56.0,34
+REC-023,  Person 23  ,person23@test.net,+1-555-900-0023,F,2024-01-24,Operator_3,books,202.0,30
+REC-024,  Person 24  ,person24@test.net,+1-555-900-0024,Female,2024-01-25,Operator_0,ELECTRONICS,90.0,20
+REC-025,,person25@test.net,+1-555-900-0025,m,2024-01-26,Operator_1,Books,176.0,39
+REC-026,  Person 26  ,person26@test.net,+1-555-900-0026,male,2024-01-27,Operator_2, electronics ,462.0,10
+REC-027,  Person 27  ,person27@test.net,+1-555-900-0027,F,2024-01-28,Operator_3,Books,396.0,4
+REC-028,  Person 28  ,person28@test.net,+1-555-900-0028,m,2024-01-29,Operator_0,ELECTRONICS,,29
+REC-029,  Person 29  ,person29@test.net,+1-555-900-0029,m,2024-01-30,Operator_1,books,227.0,39
+REC-030,,person30@test.net,+1-555-900-0030,  Male ,invalid_date,Operator_2,books,99999.0,18
+REC-031,  Person 31  ,person31@test.net,+1-555-900-0031,F,2024-02-01,Operator_3,Books,396.0,8
+REC-032,  Person 32  ,person32@test.net,+1-555-900-0032,Female,2024-02-02,Operator_0, electronics ,230.0,19
+REC-033,  Person 33  ,person33@test.net,+1-555-900-0033,m,2024-02-03,Operator_1,Books,357.0,32
+REC-034,  Person 34  ,person34@test.net,+1-555-900-0034,,2024-02-04,Operator_2,ELECTRONICS,351.0,3
+REC-035,,person35@test.net,+1-555-900-0035,F,2024-02-05,Operator_3,Books,,4
+REC-036,  Person 36  ,person36@test.net,+1-555-900-0036,male,2024-02-06,Operator_0,ELECTRONICS,114.0,14
+REC-037,  Person 37  ,person37@test.net,+1-555-900-0037,F,2024-02-07,Operator_1,ELECTRONICS,401.0,19
+REC-038,  Person 38  ,person38@test.net,+1-555-900-0038,Female,2024-02-08,Operator_2, electronics ,71.0,32
+REC-039,  Person 39  ,person39@test.net,+1-555-900-0039,m,2024-02-09,Operator_3,Electronics,230.0,9
+REC-040,,person40@test.net,+1-555-900-0040,  Male ,invalid_date,Operator_0,,282.0,15
+REC-041,  Person 41  ,person41@test.net,+1-555-900-0041,,2024-02-11,Operator_1,,296.0,52
+REC-042,  Person 42  ,person42@test.net,+1-555-900-0042,Female,2024-02-12,Operator_2,books,,56
+REC-043,  Person 43  ,person43@test.net,+1-555-900-0043,m,2024-02-13,Operator_3,books,31.0,2
+REC-044,  Person 44  ,person44@test.net,+1-555-900-0044,  Male ,2024-02-14,Operator_0, electronics ,481.0,56
+REC-045,,person45@test.net,+1-555-900-0045,Female,2024-02-15,Operator_1,books,304.0,37
+REC-046,  Person 46  ,person46@test.net,+1-555-900-0046,  Male ,2024-02-16,Operator_2,,373.0,27
+REC-047,  Person 47  ,person47@test.net,+1-555-900-0047,Female,2024-02-17,Operator_3,books,68.0,2
+REC-048,  Person 48  ,person48@test.net,+1-555-900-0048,Female,2024-02-18,Operator_0,Books,97.0,30
+REC-049,  Person 49  ,person49@test.net,+1-555-900-0049,m,2024-02-19,Operator_1,ELECTRONICS,,6
+REC-050,,person50@test.net,+1-555-900-0050,  Male ,invalid_date,Operator_2, electronics ,442.0,16
+REC-051,  Person 51  ,person51@test.net,+1-555-900-0051,  Male ,2024-02-21,Operator_3,books,311.0,34
+REC-052,  Person 52  ,person52@test.net,+1-555-900-0052,male,2024-02-22,Operator_0,ELECTRONICS,212.0,48
+REC-053,  Person 53  ,person53@test.net,+1-555-900-0053,Female,2024-02-23,Operator_1,ELECTRONICS,123.0,50
+REC-054,  Person 54  ,person54@test.net,+1-555-900-0054,F,2024-02-24,Operator_2,Books,49.0,41
+REC-055,,person55@test.net,+1-555-900-0055,male,2024-02-25,Operator_3,Books,281.0,13
+REC-056,  Person 56  ,person56@test.net,+1-555-900-0056,Female,2024-02-26,Operator_0,,,53
+REC-057,  Person 57  ,person57@test.net,+1-555-900-0057,m,2024-02-27,Operator_1,Electronics,427.0,16
+REC-058,  Person 58  ,person58@test.net,+1-555-900-0058,male,2024-02-28,Operator_2,ELECTRONICS,84.0,13
+REC-059,  Person 59  ,person59@test.net,+1-555-900-0059,F,2024-02-29,Operator_3,Electronics,318.0,49
+REC-060,,person60@test.net,+1-555-900-0060,m,invalid_date,Operator_0,Electronics,48.0,50
+REC-061,  Person 61  ,person61@test.net,+1-555-900-0061,m,2024-03-02,Operator_1,books,262.0,49
+REC-062,  Person 62  ,person62@test.net,+1-555-900-0062,,2024-03-03,Operator_2,Books,399.0,29
+REC-063,  Person 63  ,person63@test.net,+1-555-900-0063,m,2024-03-04,Operator_3,Books,,42
+REC-064,  Person 64  ,person64@test.net,+1-555-900-0064,m,2024-03-05,Operator_0,ELECTRONICS,329.0,56
+REC-065,,person65@test.net,+1-555-900-0065,m,2024-03-06,Operator_1,Electronics,171.0,29
+REC-066,  Person 66  ,person66@test.net,+1-555-900-0066,male,2024-03-07,Operator_2,books,250.0,41
+REC-067,  Person 67  ,person67@test.net,+1-555-900-0067,Female,2024-03-08,Operator_3,ELECTRONICS,417.0,38
+REC-068,  Person 68  ,person68@test.net,+1-555-900-0068,male,2024-03-09,Operator_0,Books,190.0,5
+REC-069,  Person 69  ,person69@test.net,+1-555-900-0069,Female,2024-03-10,Operator_1,books,246.0,3
+REC-070,,person70@test.net,+1-555-900-0070,male,invalid_date,Operator_2,ELECTRONICS,,5
+REC-071,  Person 71  ,person71@test.net,+1-555-900-0071,m,2024-03-12,Operator_3, electronics ,452.0,40
+REC-072,  Person 72  ,person72@test.net,+1-555-900-0072,,2024-03-13,Operator_0,books,269.0,30
+REC-073,  Person 73  ,person73@test.net,+1-555-900-0073,,2024-03-14,Operator_1,,293.0,58
+REC-074,  Person 74  ,person74@test.net,+1-555-900-0074,male,2024-03-15,Operator_2,Books,240.0,42
+REC-075,,person75@test.net,+1-555-900-0075,F,2024-03-16,Operator_3,Books,174.0,31
+REC-001,  Person 1  ,person1@test.net,+1-555-900-0001,male,2024-01-02,Operator_1, electronics ,56.0,6
+REC-002,  Person 2  ,person2@test.net,+1-555-900-0002,  Male ,2024-01-03,Operator_2,,59.0,48
+REC-003,  Person 3  ,person3@test.net,+1-555-900-0003,Female,2024-01-04,Operator_3,Electronics,425.0,36
+REC-004,  Person 4  ,person4@test.net,+1-555-900-0004,male,2024-01-05,Operator_0,Books,310.0,36
+REC-005,,person5@test.net,+1-555-900-0005,Female,2024-01-06,Operator_1, electronics ,353.0,27

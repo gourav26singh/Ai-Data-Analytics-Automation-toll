@@ -1,22 +1,47 @@
 import hashlib
+import json
 
+import pandas as pd
 import streamlit as st
 
-from modules.data_cleaning import clean_data
-from modules.data_loader import (
+from modules.brief import build_analysis_brief, suggest_problem_statements
+from modules.clean import CleaningStep, apply_cleaning_plan, propose_cleaning_plan
+from modules.dashboard import (
+    apply_chart_nl_command,
+    apply_global_filters,
+    compute_kpi_cards,
+    generate_default_dashboard,
+)
+from modules.eda import recommend_eda_analyses, run_eda_analyses
+from modules.ingest import (
+    ReadOnlySQLError,
+    join_tables,
     load_mysql,
     load_mysql_database,
     load_postgres,
     load_postgres_database,
     load_sqlite,
     load_sqlite_database,
-    load_uploaded_files,
+    load_uploaded_tables,
 )
 from modules.insights import (
+    build_chart,
     chat_with_data,
     explain_chart,
     generate_ai_chart,
     generate_ai_insights,
+    generate_ranked_insights,
+)
+from modules.ml import assess_ml_applicability, train_and_evaluate_ml
+from modules.pbi_export import build_powerbi_bundle
+from modules.profile import profile_dataset
+from modules.report import generate_docx_report, generate_pdf_report
+from modules.transform import (
+    TransformStep,
+    apply_transform_pipeline,
+    build_star_schema,
+    export_to_excel_bytes,
+    export_to_sqlite,
 )
 
 
@@ -479,6 +504,21 @@ def init_state():
         "report": None,
         "source_label": None,
         "source_signature": None,
+        "data_profile": None,
+        "problem_suggestions": [],
+        "analysis_brief": None,
+        "proposed_plan": None,
+        "cleaning_log": None,
+        "transformed_df": None,
+        "transform_steps": [],
+        "transform_log": None,
+        "star_schema": None,
+        "eda_results": [],
+        "ranked_insights": [],
+        "dashboard_charts": None,
+        "ml_result": None,
+        "ai_insights": None,
+        "chat_results": [],
     }
 
     for key, value in defaults.items():
@@ -486,10 +526,29 @@ def init_state():
             st.session_state[key] = value
 
 
+def _reset_downstream_state():
+    st.session_state.cleaned_df = None
+    st.session_state.report = None
+    st.session_state.data_profile = None
+    st.session_state.problem_suggestions = []
+    st.session_state.analysis_brief = None
+    st.session_state.proposed_plan = None
+    st.session_state.cleaning_log = None
+    st.session_state.transformed_df = None
+    st.session_state.transform_steps = []
+    st.session_state.transform_log = None
+    st.session_state.star_schema = None
+    st.session_state.eda_results = []
+    st.session_state.ranked_insights = []
+    st.session_state.dashboard_charts = None
+    st.session_state.ml_result = None
+    st.session_state.ai_insights = None
+    st.session_state.chat_results = []
+
+
 def set_dataset(df, label, signature):
     if st.session_state.source_signature != signature:
-        st.session_state.cleaned_df = None
-        st.session_state.report = None
+        _reset_downstream_state()
 
     st.session_state.raw_df = df
     st.session_state.database_tables = None
@@ -500,8 +559,7 @@ def set_dataset(df, label, signature):
 
 def set_database_tables(tables, label, signature):
     if st.session_state.source_signature != signature:
-        st.session_state.cleaned_df = None
-        st.session_state.report = None
+        _reset_downstream_state()
 
     st.session_state.database_tables = tables
     st.session_state.source_label = label
@@ -559,11 +617,16 @@ def render_upload_source():
 
     try:
         with st.spinner("Reading uploaded files..."):
-            df = load_uploaded_files(uploaded_files)
+            tables = load_uploaded_tables(uploaded_files)
 
         label = ", ".join(file.name for file in uploaded_files)
-        set_dataset(df, f"Uploaded files: {label}", upload_signature(uploaded_files))
-        st.success(f"Loaded {len(uploaded_files)} file(s), {df.shape[0]:,} rows, {df.shape[1]:,} columns.")
+        if len(tables) == 1:
+            only_df = next(iter(tables.values()))
+            set_dataset(only_df, f"Uploaded file: {label}", upload_signature(uploaded_files))
+            st.success(f"Loaded {only_df.shape[0]:,} rows, {only_df.shape[1]:,} columns.")
+        else:
+            set_database_tables(tables, f"Uploaded tables/sheets: {label}", upload_signature(uploaded_files))
+            st.success(f"Loaded {len(tables)} tables/sheets from {len(uploaded_files)} file(s).")
 
     except Exception as e:
         st.error(f"Could not load uploaded files: {e}")
@@ -783,10 +846,37 @@ def render_database_overview():
     if selected_table != st.session_state.selected_table:
         st.session_state.selected_table = selected_table
         st.session_state.raw_df = tables[selected_table]
-        st.session_state.cleaned_df = None
-        st.session_state.report = None
+        _reset_downstream_state()
 
     st.session_state.raw_df = tables[st.session_state.selected_table]
+
+    if len(tables) >= 2:
+        with st.expander("Join Tables (Optional)", expanded=False):
+            col_a, col_b, col_c = st.columns(3)
+            with col_a:
+                left_tbl = st.selectbox("Left table", table_names, key="join_left_tbl")
+            with col_b:
+                right_tbl = st.selectbox("Right table", table_names, index=min(1, len(table_names) - 1), key="join_right_tbl")
+            with col_c:
+                how = st.selectbox("Join type", ["inner", "left", "right", "outer"], key="join_how")
+
+            col_d, col_e = st.columns(2)
+            with col_d:
+                left_on = st.selectbox("Left key", list(tables[left_tbl].columns), key="join_left_key")
+            with col_e:
+                right_on = st.selectbox("Right key", list(tables[right_tbl].columns), key="join_right_key")
+
+            if st.button("Join Selected Tables"):
+                try:
+                    joined_df, join_meta = join_tables(tables[left_tbl], tables[right_tbl], left_on, right_on, how=how)
+                    joined_name = f"{left_tbl} ⋈ {right_tbl}"
+                    tables[joined_name] = joined_df
+                    st.session_state.selected_table = joined_name
+                    st.session_state.raw_df = joined_df
+                    _reset_downstream_state()
+                    st.success(f"Joined '{left_tbl}' and '{right_tbl}': {join_meta['joined_rows']:,} rows.")
+                except Exception as exc:
+                    st.error(f"Join failed: {exc}")
 
     with st.expander("Preview all loaded tables", expanded=False):
         for table_name, frame in tables.items():
@@ -794,105 +884,775 @@ def render_database_overview():
             st.dataframe(frame.head(20), use_container_width=True)
 
 
-def render_loaded_dataset():
-    df = st.session_state.raw_df
+def render_page_ingest_and_profile():
+    st.header("1. Ingest & Profile")
+    source_choice = st.radio(
+        "Choose data source",
+        ["Upload Files", "Database"],
+        horizontal=True,
+    )
 
+    if source_choice == "Upload Files":
+        render_upload_source()
+    else:
+        render_database_source()
+
+    df = st.session_state.raw_df
     if df is None:
-        st.info("Choose a file upload or database connection to start.")
+        st.info("Upload a file or connect a database to begin.")
         return
 
     st.divider()
-
     st.caption(st.session_state.source_label)
     render_database_overview()
     df = st.session_state.raw_df
 
-    metric1, metric2, metric3 = st.columns(3)
-    metric1.metric("Rows", f"{df.shape[0]:,}")
-    metric2.metric("Columns", f"{df.shape[1]:,}")
-    metric3.metric("Missing Cells", f"{int(df.isna().sum().sum()):,}")
+    if st.session_state.data_profile is None:
+        with st.spinner("Profiling dataset..."):
+            st.session_state.data_profile = profile_dataset(df)
 
-    show_dataframe("Dataset Preview", df, "show_raw_dataset")
-    show_summary(df)
+    profile = st.session_state.data_profile
+    m1, m2, m3, m4, m5 = st.columns(5)
+    m1.metric("Quality Score", f"{profile['quality_score']}/100")
+    m2.metric("Rows", f"{profile['rows']:,}")
+    m3.metric("Columns", f"{profile['columns']:,}")
+    m4.metric("Missing Cells", f"{profile['missing_cells']:,}")
+    m5.metric("Duplicates", f"{profile['duplicate_rows']:,}")
 
-    # Ask user whether to remove duplicate rows before cleaning
-    remove_dups = st.checkbox("Remove duplicate rows before cleaning", value=True)
+    st.subheader("What This Data Appears To Be About")
+    st.info(profile["plain_language_summary"])
 
-    if st.button("Clean Data", type="primary"):
-        with st.spinner("Cleaning dataset..."):
-            cleaned_df, report = clean_data(df, remove_duplicates=remove_dups)
+    st.subheader("Column Profile")
+    col_table = pd.DataFrame(
+        [
+            {
+                "column": cp["column"],
+                "dtype": cp["dtype"],
+                "role": cp["inferred_role"],
+                "meaning": cp["meaning"],
+                "missing": f"{cp['missing_count']} ({cp['missing_pct']}%)",
+                "unique": cp["unique_count"],
+                "outliers": cp["outlier_count"],
+                "invalid_dates": cp["invalid_dates_count"],
+                "inconsistent_groups": len(cp["inconsistent_categories"]),
+            }
+            for cp in profile["column_profiles"]
+        ]
+    )
+    st.dataframe(col_table, use_container_width=True)
+    show_dataframe("Raw Dataset Preview", df, "show_raw_dataset")
 
-        st.session_state.cleaned_df = cleaned_df
-        st.session_state.report = report
-        st.success("Data cleaned successfully.")
 
-
-def render_cleaned_dataset():
-    cleaned_df = st.session_state.cleaned_df
-
-    if cleaned_df is None:
+def render_page_brief():
+    st.header("2. Understand the Problem")
+    df = st.session_state.raw_df
+    profile = st.session_state.data_profile
+    if df is None or profile is None:
+        st.warning("Load and profile a dataset on Page 1 first.")
         return
 
-    st.divider()
-    st.subheader("Cleaning Report")
-    st.json(st.session_state.report)
+    if st.button("Suggest 3–5 Problem Statements from Profile"):
+        with st.spinner("Generating problem statement ideas..."):
+            st.session_state.problem_suggestions = suggest_problem_statements(profile, df)
 
-    show_dataframe("Cleaned Data", cleaned_df, "show_cleaned_dataset")
+    if st.session_state.problem_suggestions:
+        st.subheader("Suggested Problem Statements")
+        for idx, sug in enumerate(st.session_state.problem_suggestions, 1):
+            st.markdown(f"{idx}. {sug}")
 
-    st.download_button(
-        "Download Cleaned Data",
-        data=cleaned_df.to_csv(index=False),
-        file_name="cleaned_data.csv",
-        mime="text/csv",
+    existing = st.session_state.analysis_brief
+    default_ps = existing.problem_statement if existing else (
+        st.session_state.problem_suggestions[0] if st.session_state.problem_suggestions else ""
     )
 
+    with st.form("analysis_brief_form"):
+        problem_statement = st.text_area("Problem Statement", value=default_ps, height=90)
+        business_goal = st.text_input(
+            "Business Goal",
+            value=existing.business_goal if existing else "",
+            placeholder="e.g., Increase regional margin by 10% or reduce attrition",
+        )
+        kpis = st.text_input(
+            "Key KPIs (comma-separated)",
+            value=", ".join(existing.kpis) if existing else "",
+            placeholder="e.g., Total Revenue, Average Salary, Churn Rate",
+        )
+        col1, col2 = st.columns(2)
+        with col1:
+            audience = st.text_input(
+                "Target Audience",
+                value=existing.audience if existing else "Executive Leadership",
+            )
+        with col2:
+            time_period = st.text_input(
+                "Time Period",
+                value=existing.time_period if existing else "Full available dataset",
+            )
+        submitted = st.form_submit_button("Generate & Approve Analysis Brief", type="primary")
+
+    if submitted:
+        if not problem_statement.strip():
+            st.warning("Please enter or pick a problem statement.")
+        else:
+            brief = build_analysis_brief(
+                problem_statement=problem_statement,
+                business_goal=business_goal,
+                kpis=kpis,
+                audience=audience,
+                time_period=time_period,
+                profile=profile,
+                approved=True,
+            )
+            st.session_state.analysis_brief = brief
+            st.success("Analysis Brief approved.")
+
+    if st.session_state.analysis_brief:
+        st.subheader("Approved Analysis Brief")
+        st.json(st.session_state.analysis_brief.model_dump())
+
+
+def render_page_clean():
+    st.header("3. Clean Data (Approval-Gated)")
+    df = st.session_state.raw_df
+    profile = st.session_state.data_profile
+    if df is None or profile is None:
+        st.warning("Load and profile a dataset on Page 1 first.")
+        return
+
+    if st.button("Propose Cleaning Plan", type="primary") or st.session_state.proposed_plan is None:
+        st.session_state.proposed_plan = propose_cleaning_plan(
+            df, profile, st.session_state.analysis_brief
+        )
+
+    plan: list[CleaningStep] = st.session_state.proposed_plan or []
+    if not plan:
+        st.success("No cleaning issues detected! You can still proceed with the raw dataset.")
+    else:
+        st.subheader("Proposed Cleaning Steps (Approve, Edit Method, or Reject)")
+        updated_plan: list[CleaningStep] = []
+        method_options = {
+            "fill_missing_numeric": ["median", "mean", "zero", "drop_rows"],
+            "fill_missing_text": ["unknown", "mode", "drop_rows"],
+        }
+        for idx, step in enumerate(plan):
+            c1, c2, c3, c4 = st.columns([1, 2, 2, 4])
+            with c1:
+                approved = st.checkbox("Approve", value=step.approved, key=f"clean_app_{step.id}_{idx}")
+            with c2:
+                st.markdown(f"**{step.action}**\n`{step.column}`")
+            with c3:
+                if step.action in method_options:
+                    opts = method_options[step.action]
+                    method = st.selectbox(
+                        "Method",
+                        opts,
+                        index=opts.index(step.method) if step.method in opts else 0,
+                        key=f"clean_meth_{step.id}_{idx}",
+                    )
+                else:
+                    method = step.method
+                    st.caption(f"Method: `{method}`\nRows affected: {step.rows_affected:,}")
+            with c4:
+                st.write(step.reason)
+                if step.action in method_options:
+                    st.caption(f"Rows affected: {step.rows_affected:,}")
+            updated_plan.append(step.model_copy(update={"approved": approved, "method": method}))
+
+        st.session_state.proposed_plan = updated_plan
+
+        if st.button("Apply Approved Steps", type="primary"):
+            with st.spinner("Applying approved cleaning steps..."):
+                cleaned_df, log = apply_cleaning_plan(df, updated_plan)
+            st.session_state.cleaned_df = cleaned_df
+            st.session_state.cleaning_log = log
+            st.session_state.report = log
+            st.session_state.ai_insights = None
+            st.session_state.chat_results = []
+            st.success("Cleaning plan applied. Raw data remains untouched.")
+
+    if st.session_state.cleaned_df is not None and st.session_state.cleaning_log is not None:
+        log = st.session_state.cleaning_log
+        st.divider()
+        st.subheader("Before vs. After")
+        b1, b2, b3, b4 = st.columns(4)
+        b1.metric("Rows", f"{log['rows_after']:,}", delta=log["rows_after"] - log["rows_before"])
+        b2.metric("Missing Cells", f"{log['missing_after']:,}", delta=log["missing_after"] - log["missing_before"])
+        b3.metric("Duplicates", f"{log['duplicates_after']:,}", delta=log["duplicates_after"] - log["duplicates_before"])
+        b4.metric("Outliers Flagged", f"{log['outliers_flagged']:,}")
+
+        show_dataframe("Cleaned Data Preview", st.session_state.cleaned_df, "show_cleaned_dataset")
+
+        dl1, dl2 = st.columns(2)
+        with dl1:
+            st.download_button(
+                "Download Cleaned Data (CSV)",
+                data=st.session_state.cleaned_df.to_csv(index=False),
+                file_name="cleaned_data.csv",
+                mime="text/csv",
+            )
+        with dl2:
+            st.download_button(
+                "Download Replayable Cleaning Plan (JSON)",
+                data=json.dumps(log["replayable_plan"], indent=2),
+                file_name="cleaning_plan.json",
+                mime="application/json",
+            )
+
+
+def _active_analysis_df():
+    if st.session_state.transformed_df is not None:
+        return st.session_state.transformed_df
+    if st.session_state.cleaned_df is not None:
+        return st.session_state.cleaned_df
+    return st.session_state.raw_df
+
+
+def render_page_transform():
+    st.header("4. Transform & ETL")
+    base_df = st.session_state.cleaned_df if st.session_state.cleaned_df is not None else st.session_state.raw_df
+    if base_df is None:
+        st.warning("Load a dataset on Page 1 first.")
+        return
+
+    num_cols = base_df.select_dtypes(include="number").columns.tolist()
+    all_cols = base_df.columns.tolist()
+    dt_cols = base_df.select_dtypes(include=["datetime", "datetimetz"]).columns.tolist()
+
+    with st.expander("Add Derived Column (Arithmetic)", expanded=False):
+        if len(num_cols) >= 1:
+            c1, c2, c3, c4 = st.columns(4)
+            with c1:
+                new_col = st.text_input("New column name", value="derived_metric", key="etl_new_col")
+            with c2:
+                left_col = st.selectbox("Left column", num_cols, key="etl_left")
+            with c3:
+                op = st.selectbox("Operator", ["divide", "multiply", "add", "subtract"], key="etl_op")
+            with c4:
+                right_col = st.selectbox("Right column", num_cols, index=min(1, len(num_cols) - 1), key="etl_right")
+            if st.button("Add Arithmetic Step"):
+                step = TransformStep(
+                    id=f"etl_{len(st.session_state.transform_steps) + 1}",
+                    operation="derived_arithmetic",
+                    params={"new_column": new_col, "left_column": left_col, "operator": op, "right_column": right_col},
+                    reason=f"Compute {new_col} = {left_col} {op} {right_col}",
+                )
+                st.session_state.transform_steps.append(step)
+                st.success(f"Added step: {step.reason}")
+
+    if dt_cols:
+        with st.expander("Extract Date Part", expanded=False):
+            c1, c2 = st.columns(2)
+            with c1:
+                src_dt = st.selectbox("Datetime column", dt_cols, key="etl_dt_col")
+            with c2:
+                part = st.selectbox("Part", ["year", "month", "quarter", "day_of_week"], key="etl_dt_part")
+            if st.button("Add Date Part Step"):
+                step = TransformStep(
+                    id=f"etl_{len(st.session_state.transform_steps) + 1}",
+                    operation="extract_date_part",
+                    params={"source_column": src_dt, "part": part},
+                    reason=f"Extract {part} from {src_dt}",
+                )
+                st.session_state.transform_steps.append(step)
+                st.success(f"Added step: {step.reason}")
+
+    with st.expander("Filter Rows", expanded=False):
+        c1, c2, c3 = st.columns(3)
+        with c1:
+            f_col = st.selectbox("Column", all_cols, key="etl_flt_col")
+        with c2:
+            f_op = st.selectbox("Condition", ["==", "!=", ">", ">=", "<", "<=", "contains"], key="etl_flt_op")
+        with c3:
+            f_val = st.text_input("Value", key="etl_flt_val")
+        if st.button("Add Filter Step"):
+            step = TransformStep(
+                id=f"etl_{len(st.session_state.transform_steps) + 1}",
+                operation="filter_rows",
+                params={"column": f_col, "operator": f_op, "value": f_val},
+                reason=f"Filter {f_col} {f_op} {f_val}",
+            )
+            st.session_state.transform_steps.append(step)
+            st.success(f"Added step: {step.reason}")
+
+    if st.session_state.transform_steps:
+        st.subheader("Queued Transform Pipeline")
+        for idx, s in enumerate(st.session_state.transform_steps):
+            s.approved = st.checkbox(f"{s.id}: {s.reason}", value=s.approved, key=f"etl_chk_{s.id}_{idx}")
+
+    col_run, col_star = st.columns(2)
+    with col_run:
+        if st.button("Run Transform Pipeline", type="primary"):
+            try:
+                t_df, t_log = apply_transform_pipeline(base_df, st.session_state.transform_steps)
+                st.session_state.transformed_df = t_df
+                st.session_state.transform_log = t_log
+                st.success(f"Pipeline applied: {t_df.shape[0]:,} rows, {t_df.shape[1]:,} columns.")
+            except Exception as exc:
+                st.error(f"Transform failed: {exc}")
+    with col_star:
+        if st.button("Build Fact & Dimension Model"):
+            active = _active_analysis_df()
+            st.session_state.star_schema = build_star_schema(active)
+            st.success("Star schema built.")
+
+    active = _active_analysis_df()
+    show_dataframe("Active Transformed Data", active, "show_transformed_dataset")
+
+    if st.session_state.star_schema:
+        ss = st.session_state.star_schema
+        st.subheader("Fact & Dimension Model")
+        st.write("Relationships:", ss["relationships"])
+        st.caption(f"Fact rows: {len(ss['fact_main']):,} | Dimensions: {', '.join(ss['dimensions'].keys()) or 'None'}")
+
+    st.subheader("Export Data & Pipeline")
+    ex1, ex2, ex3 = st.columns(3)
+    with ex1:
+        st.download_button(
+            "Export CSV",
+            data=active.to_csv(index=False),
+            file_name="transformed_data.csv",
+            mime="text/csv",
+        )
+    with ex2:
+        tables_to_export = (
+            {"fact_main": st.session_state.star_schema["fact_main"], **st.session_state.star_schema["dimensions"]}
+            if st.session_state.star_schema
+            else {"data": active}
+        )
+        st.download_button(
+            "Export Excel (.xlsx)",
+            data=export_to_excel_bytes(tables_to_export),
+            file_name="analytics_export.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
+    with ex3:
+        if st.session_state.transform_log:
+            st.download_button(
+                "Save Pipeline (JSON)",
+                data=json.dumps(st.session_state.transform_log["replayable_pipeline"], indent=2),
+                file_name="etl_pipeline.json",
+                mime="application/json",
+            )
+
+    with st.expander("Export to SQLite Database Table", expanded=False):
+        db_out = st.text_input("SQLite output path", value="exports/analytics.db", key="etl_sqlite_path")
+        tbl_out = st.text_input("Table name", value="cleaned_analytics", key="etl_sqlite_table")
+        if st.button("Write to SQLite"):
+            try:
+                written = export_to_sqlite(active, db_out, tbl_out)
+                st.success(f"Exported {len(active):,} rows to `{db_out}` table `{written}`.")
+            except Exception as exc:
+                st.error(f"SQLite export failed: {exc}")
+
+
+def render_page_eda():
+    st.header("5. Exploratory Data Analysis (EDA)")
+    active_df = _active_analysis_df()
+    if active_df is None:
+        st.warning("Load a dataset on Page 1 first.")
+        return
+
+    recs = recommend_eda_analyses(active_df, st.session_state.data_profile, st.session_state.analysis_brief)
+    st.subheader("Recommended & Available Analyses")
+
+    selected_ids: list[str] = []
+    for rec in recs:
+        disabled = rec.get("available") is False
+        checked = st.checkbox(
+            f"**{rec['label']}** — {rec['reason']}",
+            value=rec["recommended"] and not disabled,
+            disabled=disabled,
+            key=f"eda_sel_{rec['id']}",
+        )
+        if checked and not disabled:
+            selected_ids.append(rec["id"])
+
+    if st.button("Run Selected EDA Analyses", type="primary"):
+        with st.spinner("Computing EDA on full dataset..."):
+            st.session_state.eda_results = run_eda_analyses(active_df, selected_ids)
+
+    for idx, res in enumerate(st.session_state.eda_results):
+        st.subheader(res["title"])
+        st.info(res["one_line_meaning"])
+        st.plotly_chart(res["chart"], use_container_width=True, key=f"eda_chart_{idx}")
+        st.json(res["key_numbers"])
+        st.divider()
+
+
+def render_page_insights_and_chat():
+    st.header("6. Insights & Chat")
+    active_df = _active_analysis_df()
+    if active_df is None:
+        st.warning("Load a dataset on Page 1 first.")
+        return
+
+    if st.button("Generate Business-Impact Ranked Insights", type="primary"):
+        with st.spinner("Ranking findings by business impact..."):
+            st.session_state.ranked_insights = generate_ranked_insights(
+                active_df,
+                eda_results=st.session_state.eda_results,
+                brief=st.session_state.analysis_brief,
+            )
+
+    if st.session_state.ranked_insights:
+        st.subheader("Impact-Ranked Business Insights")
+        for ins in st.session_state.ranked_insights:
+            with st.expander(f"#{ins.impact_rank} · {ins.title} ({ins.confidence} Confidence)", expanded=True):
+                st.markdown(f"**Finding:** {ins.finding}")
+                st.markdown(f"**Evidence:** {ins.evidence}")
+                st.markdown(f"**Recommended Action:** {ins.recommended_action}")
+                st.caption(f"Caveat: {ins.caveat}")
+
     st.divider()
-
-    if st.button("Generate AI Insights"):
+    if st.button("Generate Narrative AI Summary"):
         with st.spinner("Generating insights..."):
-            result = generate_ai_insights(cleaned_df)
+            st.session_state.ai_insights = generate_ai_insights(active_df)
 
-        st.subheader("AI Insights")
-        st.write(result)
+    if st.session_state.ai_insights:
+        st.subheader("Narrative Summary")
+        st.write(st.session_state.ai_insights)
 
     st.subheader("Chat with Data")
     query = st.text_input(
         "Ask a question or request a chart",
-        placeholder="Example: top 10 highest runs based on ground",
+        placeholder="Example: top 10 highest revenue based on region",
+        key="chat_query_input",
     )
 
     if st.button("Ask"):
         if not query.strip():
             st.warning("Enter a question first.")
-            return
+        else:
+            q = query.strip()
+            with st.spinner("Choosing the best answer format..."):
+                fig, chart_config = generate_ai_chart(active_df, q, return_config=True)
 
-        with st.spinner("Choosing the best answer format..."):
-            fig, chart_config = generate_ai_chart(cleaned_df, query.strip(), return_config=True)
+            if fig is not None:
+                with st.spinner("Explaining chart..."):
+                    explanation = explain_chart(active_df, q, chart_config)
+                st.session_state.chat_results.append(
+                    {
+                        "query": q,
+                        "type": "chart",
+                        "fig": fig,
+                        "chart_config": chart_config,
+                        "explanation": explanation,
+                    }
+                )
+            else:
+                with st.spinner("Answering from data..."):
+                    answer = chat_with_data(active_df, q)
+                st.session_state.chat_results.append(
+                    {
+                        "query": q,
+                        "type": "text",
+                        "answer": answer,
+                    }
+                )
 
-        if fig is not None:
-            st.subheader("Generated Chart")
-
-            if chart_config and chart_config.get("reason"):
-                st.caption(chart_config["reason"])
-
-            st.plotly_chart(fig, use_container_width=True)
-
-            with st.spinner("Explaining chart..."):
-                explanation = explain_chart(cleaned_df, query.strip(), chart_config)
-
+    for idx, item in enumerate(reversed(st.session_state.chat_results)):
+        st.markdown(f"**Q:** {item['query']}")
+        if item["type"] == "chart":
+            if item.get("chart_config") and item["chart_config"].get("reason"):
+                st.caption(item["chart_config"]["reason"])
+            st.plotly_chart(item["fig"], use_container_width=True, key=f"chat_chart_{idx}")
             st.subheader("Insight")
-            st.write(explanation)
+            st.write(item["explanation"])
+        else:
+            st.subheader("Answer")
+            st.write(item["answer"])
+        st.divider()
+
+
+def render_page_dashboard():
+    st.header("7. Interactive Dashboard")
+    active_df = _active_analysis_df()
+    if active_df is None:
+        st.warning("Load a dataset on Page 1 first.")
+        return
+
+    if st.session_state.dashboard_charts is None:
+        st.session_state.dashboard_charts = generate_default_dashboard(
+            active_df, st.session_state.analysis_brief
+        )
+
+    # Global filters & drill-down
+    dt_cols = active_df.select_dtypes(include=["datetime", "datetimetz"]).columns.tolist()
+    cat_cols = [
+        c for c in active_df.select_dtypes(exclude=["number", "datetime", "datetimetz"]).columns
+        if not c.endswith("_is_outlier") and active_df[c].nunique(dropna=True) <= 40
+    ]
+
+    with st.expander("Global Filters & Drill-Down", expanded=True):
+        cat_filters = {}
+        filter_cols = cat_cols[:3]
+        if filter_cols:
+            f_cols = st.columns(len(filter_cols))
+            for i, col in enumerate(filter_cols):
+                with f_cols[i]:
+                    opts = sorted(active_df[col].dropna().astype(str).unique().tolist())
+                    sel = st.multiselect(f"Filter {col}", opts, key=f"dash_flt_{col}")
+                    if sel:
+                        cat_filters[col] = sel
+
+        date_col = dt_cols[0] if dt_cols else None
+        date_range = None
+        if date_col:
+            valid_dates = pd.to_datetime(active_df[date_col], errors="coerce").dropna()
+            if not valid_dates.empty:
+                min_d, max_d = valid_dates.min().date(), valid_dates.max().date()
+                picked = st.date_input(f"Date Range ({date_col})", value=(min_d, max_d), key="dash_date_rng")
+                if isinstance(picked, (tuple, list)) and len(picked) == 2:
+                    date_range = picked
+
+        drill_col, drill_val = None, None
+        if cat_cols:
+            d1, d2 = st.columns(2)
+            with d1:
+                drill_col = st.selectbox("Drill-down Dimension", ["(None)"] + cat_cols, key="dash_drill_col")
+            with d2:
+                if drill_col != "(None)":
+                    d_opts = ["(All)"] + sorted(active_df[drill_col].dropna().astype(str).unique().tolist())
+                    drill_val = st.selectbox(f"Drill-down Value ({drill_col})", d_opts, key="dash_drill_val")
+
+    filtered_df = apply_global_filters(
+        active_df,
+        cat_filters=cat_filters,
+        date_col=date_col,
+        date_range=date_range,
+        drill_col=None if drill_col == "(None)" else drill_col,
+        drill_val=drill_val,
+    )
+
+    # Plain-language chart editor
+    with st.expander("Add, Edit, or Remove Charts in Plain Language", expanded=False):
+        nl_cmd = st.text_input(
+            "Describe chart change",
+            placeholder="e.g., 'add pie chart of revenue by category' or 'remove chart 2'",
+            key="dash_nl_cmd",
+        )
+        c_apply, c_reset = st.columns([1, 1])
+        with c_apply:
+            if st.button("Apply Chart Change") and nl_cmd.strip():
+                updated_charts, msg = apply_chart_nl_command(
+                    filtered_df, nl_cmd.strip(), st.session_state.dashboard_charts
+                )
+                st.session_state.dashboard_charts = updated_charts
+                st.info(msg)
+        with c_reset:
+            if st.button("Reset Default Dashboard"):
+                st.session_state.dashboard_charts = generate_default_dashboard(
+                    active_df, st.session_state.analysis_brief
+                )
+
+    tab_exec, tab_trends, tab_segs, tab_detail = st.tabs(
+        ["Executive Summary", "Trends", "Segments", "Detail Table"]
+    )
+
+    def _render_tab_charts(tab_name: str):
+        charts = [
+            (i, spec)
+            for i, spec in enumerate(st.session_state.dashboard_charts)
+            if spec.page == tab_name
+        ]
+        if not charts:
+            st.info(f"No charts assigned to {tab_name} yet.")
             return
+        for idx, spec in charts:
+            fig = build_chart(filtered_df, spec.model_dump())
+            if fig is not None:
+                st.caption(f"Chart #{idx + 1}: {spec.reason}")
+                st.plotly_chart(fig, use_container_width=True, key=f"dash_{tab_name}_{spec.id}_{idx}")
 
-        with st.spinner("Answering from data..."):
-            answer = chat_with_data(cleaned_df, query.strip())
+    with tab_exec:
+        kpis = compute_kpi_cards(filtered_df, st.session_state.analysis_brief)
+        cols = st.columns(len(kpis))
+        for i, card in enumerate(kpis):
+            cols[i].metric(card["label"], card["value"])
+        _render_tab_charts("Executive Summary")
 
-        st.subheader("Answer")
-        st.write(answer)
+    with tab_trends:
+        _render_tab_charts("Trends")
+
+    with tab_segs:
+        _render_tab_charts("Segments")
+
+    with tab_detail:
+        st.caption(f"Showing {len(filtered_df):,} filtered records.")
+        show_dataframe("Filtered Detail Table", filtered_df, "dash_detail_tbl")
+        st.download_button(
+            "Download Filtered Data (CSV)",
+            data=filtered_df.to_csv(index=False),
+            file_name="dashboard_filtered.csv",
+            mime="text/csv",
+        )
+
+
+def render_page_report():
+    st.header("8. Business Report (DOCX & PDF)")
+    active_df = _active_analysis_df()
+    if active_df is None:
+        st.warning("Load a dataset on Page 1 first.")
+        return
+
+    st.write(
+        "Download a complete business report containing the problem statement, data quality summary, "
+        "cleaning log, EDA charts, impact-ranked insights, recommendations, and limitations."
+    )
+
+    c1, c2 = st.columns(2)
+    with c1:
+        docx_bytes = generate_docx_report(
+            active_df,
+            profile=st.session_state.data_profile,
+            brief=st.session_state.analysis_brief,
+            cleaning_log=st.session_state.cleaning_log,
+            eda_results=st.session_state.eda_results,
+            ranked_insights=st.session_state.ranked_insights,
+        )
+        st.download_button(
+            "Download Report (.docx)",
+            data=docx_bytes,
+            file_name="business_analytics_report.docx",
+            mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            type="primary",
+        )
+
+    with c2:
+        pdf_bytes = generate_pdf_report(
+            active_df,
+            profile=st.session_state.data_profile,
+            brief=st.session_state.analysis_brief,
+            cleaning_log=st.session_state.cleaning_log,
+            eda_results=st.session_state.eda_results,
+            ranked_insights=st.session_state.ranked_insights,
+        )
+        st.download_button(
+            "Download Report (.pdf)",
+            data=pdf_bytes,
+            file_name="business_analytics_report.pdf",
+            mime="application/pdf",
+            type="primary",
+        )
+
+
+def render_page_powerbi():
+    st.header("9. Power BI Export")
+    active_df = _active_analysis_df()
+    if active_df is None:
+        st.warning("Load a dataset on Page 1 first.")
+        return
+
+    bundle = build_powerbi_bundle(active_df, brief=st.session_state.analysis_brief)
+
+    st.download_button(
+        "Download Power BI Bundle (.zip: Clean Fact/Dim CSVs + DAX + Layout Guide)",
+        data=bundle["zip_bytes"],
+        file_name="powerbi_export_bundle.zip",
+        mime="application/zip",
+        type="primary",
+    )
+
+    st.subheader("Suggested Relationships")
+    if bundle["relationships"]:
+        st.dataframe(bundle["relationships"], use_container_width=True)
+    else:
+        st.info("No dimension relationships detected; export contains `fact_main`.")
+
+    st.subheader("DAX Measures")
+    st.code("\n\n".join(m["dax"] for m in bundle["dax_measures"]), language="dax")
+
+    st.subheader("Page Layout Guide")
+    st.markdown(bundle["layout_guide"])
+
+
+def render_page_ml():
+    st.header("10. Machine Learning (Optional)")
+    active_df = _active_analysis_df()
+    if active_df is None:
+        st.warning("Load a dataset on Page 1 first.")
+        return
+
+    check = assess_ml_applicability(active_df, st.session_state.analysis_brief)
+    if check["needed"]:
+        st.success(f"Recommended ML Task: **{check['suggested_task']}** — {check['reason']}")
+    else:
+        st.info(f"ML Not Required by Brief: {check['reason']} You can still run an optional experiment below.")
+
+    if check["size_warning"]:
+        st.warning(check["size_warning"])
+
+    if check["too_small"]:
+        st.error("Dataset has fewer than 30 rows; ML training is disabled to avoid misleading results.")
+        return
+
+    task_options = ["regression", "classification", "forecasting", "clustering"]
+    default_idx = task_options.index(check["suggested_task"]) if check["suggested_task"] in task_options else 0
+    task = st.selectbox("ML Task", task_options, index=default_idx, key="ml_task_sel")
+
+    target_col = None
+    date_col = None
+    if task != "clustering":
+        if task == "classification":
+            candidates = active_df.select_dtypes(exclude=["number", "datetime", "datetimetz"]).columns.tolist()
+        else:
+            candidates = [c for c in active_df.select_dtypes(include="number").columns if not c.endswith("_is_outlier")]
+        if candidates:
+            target_col = st.selectbox("Target Column", candidates, key="ml_target_sel")
+
+    if task == "forecasting":
+        dt_cols = active_df.select_dtypes(include=["datetime", "datetimetz"]).columns.tolist()
+        if dt_cols:
+            date_col = st.selectbox("Date Column", dt_cols, key="ml_date_sel")
+
+    if st.button("Train & Compare with Baseline", type="primary"):
+        try:
+            with st.spinner("Training scikit-learn model and checking for data leakage..."):
+                st.session_state.ml_result = train_and_evaluate_ml(
+                    active_df, task=task, target_col=target_col, date_col=date_col
+                )
+        except Exception as exc:
+            st.error(f"ML training failed: {exc}")
+
+    if st.session_state.ml_result:
+        res = st.session_state.ml_result
+        st.subheader(f"Results: {res['model_name']}")
+        st.info(res["baseline_comparison"])
+        st.json(res["metrics"])
+        if res["leakage_warnings"]:
+            st.subheader("Data Leakage & Feature Checks")
+            for w in res["leakage_warnings"]:
+                st.warning(w)
 
 
 init_state()
 inject_styles()
+
+with st.sidebar:
+    st.markdown("### Workflow Stages")
+    page = st.radio(
+        "Navigate",
+        [
+            "1. Ingest & Profile",
+            "2. Understand Problem",
+            "3. Clean Data",
+            "4. Transform & ETL",
+            "5. EDA",
+            "6. Insights & Chat",
+            "7. Dashboard",
+            "8. Report",
+            "9. Power BI Export",
+            "10. ML (Optional)",
+        ],
+        label_visibility="collapsed",
+    )
+    if st.session_state.raw_df is not None:
+        st.divider()
+        st.caption(f"Active rows: {len(st.session_state.raw_df):,}")
+        if st.session_state.analysis_brief:
+            st.success("Brief: Approved")
+        if st.session_state.cleaned_df is not None:
+            st.success("Data: Cleaned")
 
 st.markdown(
     """
@@ -915,49 +1675,28 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-st.title("AI Data Analyst Automation Tool")
+st.title("AI Data Analyst Tool v2")
 
-st.markdown(
-    """
-    <p style="
-        text-align:center;
-        color:#94a3b8;
-        font-size:1.05rem;
-        font-weight:400;
-        margin-top:-0.5rem;
-        margin-bottom:0.8rem;
-        line-height:1.6;
-    ">
-        Upload files or connect a database · Clean & transform · Generate insights & charts with AI
-    </p>
-    <div style="text-align:center; margin-bottom:1.8rem;">
-        <span style="display:inline-block; font-size:0.72rem; font-weight:600; color:#a78bfa;
-            background:rgba(167,139,250,0.08); border:1px solid rgba(167,139,250,0.15);
-            border-radius:50px; padding:0.25rem 0.8rem; margin:0 0.25rem;">📊 Smart Cleaning</span>
-        <span style="display:inline-block; font-size:0.72rem; font-weight:600; color:#38d5c8;
-            background:rgba(56,213,200,0.08); border:1px solid rgba(56,213,200,0.15);
-            border-radius:50px; padding:0.25rem 0.8rem; margin:0 0.25rem;">💬 Chat with Data</span>
-        <span style="display:inline-block; font-size:0.72rem; font-weight:600; color:#fb7185;
-            background:rgba(251,113,133,0.08); border:1px solid rgba(251,113,133,0.15);
-            border-radius:50px; padding:0.25rem 0.8rem; margin:0 0.25rem;">📈 AI Visualizations</span>
-    </div>
-    """,
-    unsafe_allow_html=True,
-)
-
-source_choice = st.radio(
-    "Choose data source",
-    ["Upload Files", "Database"],
-    horizontal=True,
-)
-
-if source_choice == "Upload Files":
-    render_upload_source()
+if page == "1. Ingest & Profile":
+    render_page_ingest_and_profile()
+elif page == "2. Understand Problem":
+    render_page_brief()
+elif page == "3. Clean Data":
+    render_page_clean()
+elif page == "4. Transform & ETL":
+    render_page_transform()
+elif page == "5. EDA":
+    render_page_eda()
+elif page == "6. Insights & Chat":
+    render_page_insights_and_chat()
+elif page == "7. Dashboard":
+    render_page_dashboard()
+elif page == "8. Report":
+    render_page_report()
+elif page == "9. Power BI Export":
+    render_page_powerbi()
 else:
-    render_database_source()
-
-render_loaded_dataset()
-render_cleaned_dataset()
+    render_page_ml()
 
 # ── Footer ──
 st.markdown(

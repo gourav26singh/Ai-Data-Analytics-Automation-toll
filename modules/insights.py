@@ -1,37 +1,33 @@
+"""Insights, chat, and Plotly chart building using full-dataset aggregates and word-boundary matching."""
+
+from __future__ import annotations
+
 import json
-import os
 import re
+from typing import Any, Literal
 
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
-from openai import OpenAI
+from pydantic import BaseModel, Field
 
-
-API_KEY = os.getenv("XAI_API_KEY") or os.getenv("GROQ_API_KEY")
-MODEL = os.getenv("AI_ANALYST_MODEL", "openai/gpt-oss-120b")
-
-client = (
-    OpenAI(api_key=API_KEY, base_url="https://api.groq.com/openai/v1")
-    if API_KEY
-    else None
+from modules.llm import (
+    LLMError,
+    build_full_dataset_summary,
+    get_llm_client,
+    is_llm_available,
 )
 
 
-def _call_ai(prompt):
-    if client is None:
-        raise RuntimeError("Set XAI_API_KEY or GROQ_API_KEY to use AI answers.")
-
-    response = client.chat.completions.create(
-        model=MODEL,
-        messages=[{"role": "user", "content": prompt}],
-        temperature=0.1,
-    )
-
-    return response.choices[0].message.content
+def _has_word(text: str, word: str) -> bool:
+    return bool(re.search(rf"\b{re.escape(word)}\b", text))
 
 
-def _data_profile(df):
+def _has_any_word(text: str, words: list[str]) -> bool:
+    return any(_has_word(text, w) for w in words)
+
+
+def _data_profile(df: pd.DataFrame) -> dict[str, Any]:
     numeric_cols = df.select_dtypes(include="number").columns.tolist()
     datetime_cols = df.select_dtypes(include=["datetime", "datetimetz"]).columns.tolist()
     categorical_cols = [
@@ -47,23 +43,172 @@ def _data_profile(df):
     }
 
 
-def _sample_text(df, rows=50):
-    return df.head(rows).astype(str).to_string()
+class RankedInsight(BaseModel):
+    """A business-impact-ranked finding grounded in Python-computed evidence."""
+
+    title: str
+    impact_rank: int
+    finding: str
+    evidence: str
+    recommended_action: str
+    confidence: Literal["High", "Medium", "Low"]
+    caveat: str
 
 
-def generate_ai_insights(df):
+class RankedInsightsResponse(BaseModel):
+    insights: list[RankedInsight] = Field(..., min_length=1, max_length=8)
+
+
+def _offline_ranked_insights(
+    df: pd.DataFrame, eda_results: list[dict[str, Any]] | None = None
+) -> list[RankedInsight]:
+    """Build impact-ranked insights deterministically from EDA key numbers and full-dataset aggregates."""
+    insights: list[RankedInsight] = []
+    rank = 1
+    eda_map = {item["id"]: item for item in (eda_results or [])}
+
+    if "segmentation" in eda_map:
+        kn = eda_map["segmentation"]["key_numbers"]
+        insights.append(
+            RankedInsight(
+                title=f"Segment Performance Gap in {kn['dimension']}",
+                impact_rank=rank,
+                finding=f"'{kn['top_segment']}' leads {kn['dimension']} in {kn['metric']}, outperforming '{kn['bottom_segment']}'.",
+                evidence=f"{kn['top_segment']} total = {kn['top_sum']:,.2f} vs {kn['bottom_segment']} total = {kn['bottom_sum']:,.2f} across {kn['segments_shown']} segments.",
+                recommended_action=f"Investigate drivers behind '{kn['top_segment']}' performance and replicate best practices in lagging {kn['dimension']} segments.",
+                confidence="High",
+                caveat="Segment differences reflect observed totals and do not establish causal drivers.",
+            )
+        )
+        rank += 1
+
+    if "time_trend" in eda_map:
+        kn = eda_map["time_trend"]["key_numbers"]
+        insights.append(
+            RankedInsight(
+                title=f"Time-Series Shift ({kn['pct_change']}%)",
+                impact_rank=rank,
+                finding=f"The primary metric changed by {kn['pct_change']}% between the first and last observed periods.",
+                evidence=f"First period = {kn['first_period_value']:,.2f}; Last period = {kn['last_period_value']:,.2f} across {kn['periods']} periods.",
+                recommended_action="Review operational or seasonal events around peak and trough periods before setting targets.",
+                confidence="Medium",
+                caveat="Endpoint comparisons can be sensitive to partial periods or seasonality.",
+            )
+        )
+        rank += 1
+
+    if "outlier" in eda_map:
+        kn = eda_map["outlier"]["key_numbers"]
+        if kn["outlier_count"] > 0:
+            insights.append(
+                RankedInsight(
+                    title=f"Extreme Values Detected in {kn['column']}",
+                    impact_rank=rank,
+                    finding=f"{kn['outlier_count']} records fall outside normal IQR bounds for {kn['column']}.",
+                    evidence=f"IQR bounds [{kn['iqr_low']:,.2f}, {kn['iqr_high']:,.2f}]; {kn['outlier_count']} flagged rows out of {len(df):,}.",
+                    recommended_action=f"Audit flagged {kn['column']} outliers to separate high-value opportunities from data-entry errors.",
+                    confidence="High",
+                    caveat="Statistical outliers are flagged, not removed; verify business validity before excluding.",
+                )
+            )
+            rank += 1
+
+    if "correlation" in eda_map and eda_map["correlation"]["key_numbers"].get("strongest_pair"):
+        kn = eda_map["correlation"]["key_numbers"]
+        insights.append(
+            RankedInsight(
+                title=f"Linear Association: {kn['strongest_pair']}",
+                impact_rank=rank,
+                finding=f"{kn['strongest_pair']} exhibit a linear correlation of r = {kn['strongest_r']}.",
+                evidence=f"Full-dataset Pearson r = {kn['strongest_r']} across {len(df):,} rows.",
+                recommended_action="Use this relationship for segmentation or feature selection, and test hypotheses with controlled comparisons.",
+                confidence="Medium" if abs(kn["strongest_r"]) >= 0.5 else "Low",
+                caveat="Correlation does not imply causation; confounding variables may explain the association.",
+            )
+        )
+        rank += 1
+
+    if not insights:
+        summary = build_full_dataset_summary(df)
+        insights.append(
+            RankedInsight(
+                title="Baseline Dataset Coverage",
+                impact_rank=1,
+                finding=f"Dataset contains {summary['rows']:,} records across {len(summary['columns'])} columns.",
+                evidence=f"Missing cells: {summary['total_missing_cells']:,}; Duplicate rows: {summary['duplicate_rows']:,}.",
+                recommended_action="Run EDA analyses (segmentation, time trend, correlation) to surface specific business drivers.",
+                confidence="High",
+                caveat="Summary metrics only; run targeted EDA for deeper evidence.",
+            )
+        )
+
+    return insights
+
+
+def generate_ranked_insights(
+    df: pd.DataFrame,
+    eda_results: list[dict[str, Any]] | None = None,
+    brief: Any | None = None,
+) -> list[RankedInsight]:
+    """Generate business-impact-ranked findings with evidence, action, confidence, and non-causation caveats."""
+    if not is_llm_available():
+        return _offline_ranked_insights(df, eda_results)
+
     try:
-        profile = _data_profile(df)
+        summary = build_full_dataset_summary(df, sample_rows=5)
+        eda_numbers = [
+            {"id": item["id"], "title": item["title"], "key_numbers": item["key_numbers"]}
+            for item in (eda_results or [])
+        ]
+        brief_text = brief.model_dump() if hasattr(brief, "model_dump") else (brief or {})
+        prompt = (
+            "You are a senior data analyst. Rank the top business findings by business impact (impact_rank 1 = highest).\n"
+            "Rules:\n"
+            "- Every number in `evidence` MUST come from the Python-computed aggregates or EDA key_numbers below.\n"
+            "- NEVER present correlation as causation; state non-causation caveats explicitly.\n"
+            "- Include a concrete recommended_action and confidence (High/Medium/Low).\n\n"
+            f"Analysis Brief:\n{json.dumps(brief_text, default=str)}\n\n"
+            f"EDA Key Numbers:\n{json.dumps(eda_numbers, default=str)}\n\n"
+            f"Full-Dataset Summary:\n{json.dumps(summary, default=str)}"
+        )
+        res = get_llm_client().call_json(prompt, RankedInsightsResponse)
+        return sorted(res.insights, key=lambda x: x.impact_rank)
+    except Exception:
+        return _offline_ranked_insights(df, eda_results)
+
+
+def _offline_insights_summary(summary: dict[str, Any]) -> str:
+    lines = [
+        f"**Offline Dataset Summary** ({summary['rows']:,} rows, {len(summary['columns'])} columns)",
+        f"- Missing cells: {summary['total_missing_cells']:,} | Duplicate rows: {summary['duplicate_rows']:,}",
+    ]
+    for col in summary["numeric_columns"][:5]:
+        stats = summary["column_aggregates"][col].get("stats")
+        if stats:
+            lines.append(
+                f"- `{col}`: min={stats['min']:,.2f}, median={stats['median']:,.2f}, "
+                f"mean={stats['mean']:,.2f}, max={stats['max']:,.2f}, sum={stats['sum']:,.2f}"
+            )
+    lines.append("\n*Set an API key in `.env` (GROQ_API_KEY, XAI_API_KEY, or OPENAI_API_KEY) for AI narrative insights.*")
+    return "\n".join(lines)
+
+
+def generate_ai_insights(df: pd.DataFrame) -> str:
+    """Generate executive insights using full-dataset aggregates and a masked sample."""
+    summary = build_full_dataset_summary(df)
+    if not is_llm_available():
+        return _offline_insights_summary(summary)
+
+    try:
         prompt = f"""
 You are a senior data analyst.
 
-Analyze only the dataset provided. Do not invent missing context.
+Analyze only the dataset summary and full-dataset aggregates provided below.
+Every number you cite MUST come from `column_aggregates` or `rows` (computed on the full dataset).
+Do not invent missing context or extrapolate from sample rows.
 
-Dataset profile:
-{json.dumps(profile, default=str)}
-
-Sample data:
-{_sample_text(df)}
+Full-dataset summary (with PII-masked 10-row sample):
+{json.dumps(summary, default=str)}
 
 Return:
 1. Executive summary
@@ -73,53 +218,59 @@ Return:
 5. Practical recommendations
 6. Risks, anomalies, or follow-up questions
 """
+        return get_llm_client().call_text(prompt)
+    except LLMError as exc:
+        return f"Error generating AI insights: {exc}"
+    except Exception as exc:
+        return f"Error generating AI insights: {exc}"
 
-        return _call_ai(prompt)
 
-    except Exception as e:
-        return f"Error generating AI insights: {str(e)}"
+def chat_with_data(df: pd.DataFrame, user_query: str) -> str:
+    """Answer a user question using full-dataset aggregates and a PII-masked sample."""
+    summary = build_full_dataset_summary(df)
+    if not is_llm_available():
+        return (
+            "LLM API key is not configured. Here is the full-dataset summary computed in Python:\n\n"
+            + _offline_insights_summary(summary)
+        )
 
-
-def chat_with_data(df, user_query):
     try:
-        profile = _data_profile(df)
         prompt = f"""
 You are a senior data analyst.
 
-Answer the user's question using only the dataset below. If the data is not
-enough, say exactly what is missing.
+Answer the user's question using ONLY the full-dataset summary and aggregates below.
+If the data or aggregates cannot answer the question, state clearly what is missing.
 
-Dataset profile:
-{json.dumps(profile, default=str)}
-
-Sample data:
-{_sample_text(df)}
+Full-dataset summary (with PII-masked 10-row sample):
+{json.dumps(summary, default=str)}
 
 User question:
 {user_query}
 
 Keep the answer practical and concise. Mention data limitations when relevant.
 """
+        return get_llm_client().call_text(prompt)
+    except LLMError as exc:
+        return f"Error: {exc}"
+    except Exception as exc:
+        return f"Error: {exc}"
 
-        return _call_ai(prompt)
 
-    except Exception as e:
-        return f"Error: {str(e)}"
-
-
-def _normalize(value):
+def _normalize(value: Any) -> str:
     return re.sub(r"[^a-z0-9]+", " ", str(value).lower()).strip()
 
 
-def _column_score(query, column):
+def _column_score(query: str, column: str) -> int:
     query_norm = _normalize(query)
     query_tokens = set(query_norm.split())
     column_norm = _normalize(column)
     column_tokens = column_norm.split()
     score = 0
 
-    if column_norm and column_norm in query_norm:
+    if column_norm and _has_word(query_norm, column_norm):
         score += 8
+    elif column_norm and column_norm in query_norm:
+        score += 4
 
     joined_column = column_norm.replace(" ", "")
     joined_query = query_norm.replace(" ", "")
@@ -130,13 +281,11 @@ def _column_score(query, column):
         variants = {token, token.rstrip("s")}
         if variants & query_tokens:
             score += 4
-        elif any(variant and variant in query_norm for variant in variants):
-            score += 1
 
     return score
 
 
-def _mentioned_columns(query, columns):
+def _mentioned_columns(query: str, columns: list[str]) -> list[str]:
     matches = []
 
     for column in columns:
@@ -154,55 +303,55 @@ def _mentioned_columns(query, columns):
     return [column for column, _, _ in matches]
 
 
-def _best_column(query, columns):
+def _best_column(query: str, columns: list[str]) -> str | None:
     matches = _mentioned_columns(query, columns)
     return matches[0] if matches else None
 
 
-def _extract_limit(query):
+def _extract_limit(query: str) -> int | None:
     lower = query.lower()
     match = re.search(r"\b(?:top|bottom|first|last)\s+(\d+)\b", lower)
 
     if match:
         return int(match.group(1))
 
-    if any(word in lower for word in ["top", "bottom", "highest", "lowest"]):
+    if _has_any_word(lower, ["top", "bottom", "highest", "lowest"]):
         return 10
 
     return None
 
 
-def _sort_direction(query):
+def _sort_direction(query: str) -> str | None:
     lower = query.lower()
 
-    if any(word in lower for word in ["bottom", "lowest", "smallest", "least", "minimum", "min"]):
+    if _has_any_word(lower, ["bottom", "lowest", "smallest", "least", "minimum", "min"]):
         return "asc"
 
-    if any(word in lower for word in ["top", "highest", "largest", "greatest", "maximum", "max", "most"]):
+    if _has_any_word(lower, ["top", "highest", "largest", "greatest", "maximum", "max", "most"]):
         return "desc"
 
     return None
 
 
-def _aggregation_from_query(query, chart_type=None):
+def _aggregation_from_query(query: str, chart_type: str | None = None) -> str:
     lower = query.lower()
 
-    if any(word in lower for word in ["average", "avg", "mean"]):
+    if _has_any_word(lower, ["average", "avg", "mean"]):
         return "mean"
 
-    if "median" in lower:
+    if _has_word(lower, "median"):
         return "median"
 
-    if any(word in lower for word in ["total", "sum", "overall"]):
+    if _has_any_word(lower, ["total", "sum", "overall"]):
         return "sum"
 
-    if any(word in lower for word in ["count", "number of", "frequency", "how many", "distribution"]):
+    if _has_any_word(lower, ["count", "number of", "frequency", "how many", "distribution"]):
         return "count"
 
-    if any(word in lower for word in ["highest", "maximum", "max", "largest", "top"]):
+    if _has_any_word(lower, ["highest", "maximum", "max", "largest", "top"]):
         return "max"
 
-    if any(word in lower for word in ["lowest", "minimum", "min", "smallest", "bottom"]):
+    if _has_any_word(lower, ["lowest", "minimum", "min", "smallest", "bottom"]):
         return "min"
 
     if chart_type in {"pie", "histogram"}:
@@ -211,7 +360,7 @@ def _aggregation_from_query(query, chart_type=None):
     return "sum"
 
 
-def _group_column_from_query(query, columns):
+def _group_column_from_query(query: str, columns: list[str]) -> str | None:
     lower = query.lower()
     patterns = [
         r"(?:based on|grouped by|according to|by|per)\s+([a-zA-Z0-9_ ]+)",
@@ -235,7 +384,7 @@ def _group_column_from_query(query, columns):
     return None
 
 
-def _looks_like_chart_query(query, profile):
+def _looks_like_chart_query(query: str, profile: dict[str, Any]) -> bool:
     lower = query.lower()
     chart_words = [
         "chart",
@@ -263,14 +412,14 @@ def _looks_like_chart_query(query, profile):
         "average",
     ]
 
-    if any(word in lower for word in chart_words):
+    if _has_any_word(lower, chart_words):
         return True
 
     mentioned = _mentioned_columns(query, profile["columns"])
     return len(mentioned) >= 2
 
 
-def _deterministic_chart_plan(df, user_query):
+def _deterministic_chart_plan(df: pd.DataFrame, user_query: str) -> dict[str, Any] | None:
     profile = _data_profile(df)
 
     if not user_query or not _looks_like_chart_query(user_query, profile):
@@ -291,7 +440,7 @@ def _deterministic_chart_plan(df, user_query):
     x = group_col
     y = None
 
-    if "correlation" in lower and len(numeric_cols) >= 2:
+    if _has_word(lower, "correlation") and len(numeric_cols) >= 2:
         return {
             "chart_type": "heatmap",
             "x": None,
@@ -304,17 +453,17 @@ def _deterministic_chart_plan(df, user_query):
             "reason": "Correlation is best shown with a heatmap.",
         }
 
-    if any(word in lower for word in ["distribution", "histogram", "frequency"]):
+    if _has_any_word(lower, ["distribution", "histogram", "frequency"]):
         chart_type = "histogram"
         x = mentioned_numeric[0] if mentioned_numeric else (numeric_cols[0] if numeric_cols else None)
         y = None
 
-    elif any(word in lower for word in ["box", "outlier", "spread"]):
+    elif _has_any_word(lower, ["box", "outlier", "spread"]):
         chart_type = "box"
         y = mentioned_numeric[0] if mentioned_numeric else (numeric_cols[0] if numeric_cols else None)
         x = group_col or (mentioned_categorical[0] if mentioned_categorical else None)
 
-    elif any(word in lower for word in [" vs ", " versus ", "relationship", "scatter"]):
+    elif _has_any_word(lower, ["vs", "versus", "relationship", "scatter"]):
         if len(mentioned_numeric) >= 2:
             chart_type = "scatter"
             x, y = mentioned_numeric[:2]
@@ -322,12 +471,12 @@ def _deterministic_chart_plan(df, user_query):
             chart_type = "scatter"
             x, y = numeric_cols[:2]
 
-    elif any(word in lower for word in ["trend", "over time", "timeline", "by date"]) or mentioned_datetime:
+    elif _has_any_word(lower, ["trend", "over time", "timeline", "by date"]) or mentioned_datetime:
         chart_type = "line"
         x = mentioned_datetime[0] if mentioned_datetime else (datetime_cols[0] if datetime_cols else x)
         y = mentioned_numeric[0] if mentioned_numeric else (numeric_cols[0] if numeric_cols else None)
 
-    elif any(word in lower for word in ["share", "percentage", "proportion", "pie"]):
+    elif _has_any_word(lower, ["share", "percentage", "proportion", "pie"]):
         chart_type = "pie"
         x = group_col or (mentioned_categorical[0] if mentioned_categorical else None)
         y = mentioned_numeric[0] if mentioned_numeric else None
@@ -379,7 +528,7 @@ def _deterministic_chart_plan(df, user_query):
     }
 
 
-def _chart_reason(chart_type, x, y, aggregation, limit):
+def _chart_reason(chart_type: str, x: str | None, y: str | None, aggregation: str, limit: int | None) -> str:
     if chart_type == "bar" and limit:
         return "A sorted bar chart is best for ranking top or bottom categories."
 
@@ -401,9 +550,9 @@ def _chart_reason(chart_type, x, y, aggregation, limit):
     return f"Using {aggregation} of {y} by {x}."
 
 
-def _title(plan):
+def _title(plan: dict[str, Any]) -> str:
     if plan.get("title"):
-        return plan["title"]
+        return str(plan["title"])
 
     chart_type = plan.get("chart_type")
     x = plan.get("x")
@@ -425,12 +574,12 @@ def _title(plan):
 
     prefix = f"Top {limit} " if limit else ""
     if aggregation and y:
-        return f"{prefix}{aggregation.title()} {clean_y} by {clean_x}"
+        return f"{prefix}{str(aggregation).title()} {clean_y} by {clean_x}"
 
     return f"{clean_x} vs {clean_y}".strip()
 
 
-def _prepare_chart_data(df, plan):
+def _prepare_chart_data(df: pd.DataFrame, plan: dict[str, Any]) -> tuple[pd.DataFrame, str | None, str | None]:
     chart_type = plan.get("chart_type")
     x = plan.get("x")
     y = plan.get("y")
@@ -457,7 +606,6 @@ def _prepare_chart_data(df, plan):
 
     elif chart_type in {"bar", "line", "pie"} and x and y:
         data = data.groupby(x, dropna=False)[y].sum().reset_index()
-        y = y
 
     if y and y in data.columns:
         if sort:
@@ -469,7 +617,8 @@ def _prepare_chart_data(df, plan):
     return data, x, y
 
 
-def build_chart(df, config):
+def build_chart(df: pd.DataFrame, config: dict[str, Any] | None) -> go.Figure | None:
+    """Build a dark-themed Plotly figure from a validated chart config."""
     if not config:
         return None
 
@@ -550,12 +699,15 @@ def build_chart(df, config):
 
         return fig
 
-    except Exception as e:
-        print("Build Chart Error:", e)
+    except Exception as exc:
+        print("Build Chart Error:", exc)
         return None
 
 
-def generate_ai_chart(df, user_query, return_config=False):
+def generate_ai_chart(
+    df: pd.DataFrame, user_query: str, return_config: bool = False
+) -> go.Figure | None | tuple[go.Figure | None, dict[str, Any] | None]:
+    """Generate a deterministic Plotly chart from a natural language query."""
     plan = _deterministic_chart_plan(df, user_query)
     fig = build_chart(df, plan)
 
@@ -565,16 +717,23 @@ def generate_ai_chart(df, user_query, return_config=False):
     return fig
 
 
-def explain_chart(df, user_query, chart_config=None):
+def explain_chart(df: pd.DataFrame, user_query: str, chart_config: dict[str, Any] | None = None) -> str:
+    """Explain a generated chart using full aggregated chart data."""
+    plan = chart_config or _deterministic_chart_plan(df, user_query)
+
+    if not plan:
+        return "No chart was generated for this question."
+
+    chart_data, _, _ = _prepare_chart_data(df, plan)
+    chart_preview = chart_data.head(20).astype(str).to_string()
+
+    if not is_llm_available():
+        return (
+            f"Chart type: `{plan.get('chart_type')}` ({plan.get('reason')})\n\n"
+            f"Top computed values:\n```\n{chart_preview}\n```"
+        )
+
     try:
-        plan = chart_config or _deterministic_chart_plan(df, user_query)
-
-        if not plan:
-            return "No chart was generated for this question."
-
-        chart_data, _, _ = _prepare_chart_data(df, plan)
-        chart_preview = chart_data.head(20).astype(str).to_string()
-
         prompt = f"""
 You are a senior data analyst.
 
@@ -584,7 +743,7 @@ A chart was generated for this user question:
 Chart plan:
 {json.dumps(plan, default=str)}
 
-Chart data preview:
+Computed chart data (aggregated over the full dataset):
 {chart_preview}
 
 Explain:
@@ -593,10 +752,10 @@ Explain:
 - Why this chart type fits the question
 - Any limitations in the data
 
-Do not invent numbers that are not shown in the chart data preview.
+Do not invent numbers that are not shown in the computed chart data.
 """
-
-        return _call_ai(prompt)
-
-    except Exception as e:
-        return f"Error explaining chart: {str(e)}"
+        return get_llm_client().call_text(prompt)
+    except LLMError as exc:
+        return f"Error explaining chart: {exc}"
+    except Exception as exc:
+        return f"Error explaining chart: {exc}"
