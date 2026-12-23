@@ -18,6 +18,14 @@ from modules.llm import (
     get_llm_client,
     is_llm_available,
 )
+from modules.validation import (
+    count_missing_with_markers,
+    detect_domains,
+    detect_outliers_multimethod,
+    detect_semantic_type,
+    validate_dataset,
+    validate_date_series,
+)
 
 _DATE_HINT = re.compile(
     r"(?:\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{2,4}|"
@@ -179,35 +187,52 @@ def _llm_plain_summary(df: pd.DataFrame, profile: dict[str, Any]) -> str:
 
 
 def profile_dataset(df: pd.DataFrame, include_llm_summary: bool = True) -> dict[str, Any]:
-    """Compute a comprehensive, domain-agnostic profile and quality score for df."""
+    """Compute a comprehensive, domain-agnostic profile, domain detection, and quality score for df."""
     total_rows = int(len(df))
     total_cols = int(df.shape[1])
     total_cells = max(total_rows * total_cols, 1)
-    missing_cells = int(df.isna().sum().sum())
-    missing_pct = round((missing_cells / total_cells) * 100, 2)
+
+    domain_info = detect_domains(df)
+    validation = validate_dataset(df, domains=domain_info["detected_domains"])
+
+    missing_cells = int(validation.get("missing_total", df.isna().sum().sum()))
+    missing_pct = round((missing_cells / total_cells) * 100, 2) if total_rows > 0 else 0.0
     duplicate_rows = int(df.duplicated().sum()) if total_rows > 0 else 0
     duplicate_pct = round((duplicate_rows / max(total_rows, 1)) * 100, 2)
 
     column_profiles: list[dict[str, Any]] = []
     total_outliers = 0
     total_invalid_dates = 0
+    total_ambiguous_dates = 0
     inconsistent_cat_cols = 0
 
     for col in df.columns:
         series = df[col]
-        col_missing = int(series.isna().sum())
-        col_missing_pct = round((col_missing / max(total_rows, 1)) * 100, 2)
+        col_missing = count_missing_with_markers(series)
+        col_missing_pct = round((col_missing / max(total_rows, 1)) * 100, 2) if total_rows > 0 else 0.0
         unique_count = int(series.nunique(dropna=True))
 
         is_date_like, invalid_dates = _detect_date_candidates(series)
+        ambiguous_dates = 0
+        inferred_date_format = "NONE"
+        if is_date_like and not pd.api.types.is_datetime64_any_dtype(series):
+            dv = validate_date_series(series)
+            invalid_dates = dv["invalid_count"]
+            ambiguous_dates = dv["ambiguous_count"]
+            inferred_date_format = dv.get("inferred_format", "NONE")
         total_invalid_dates += invalid_dates
+        total_ambiguous_dates += ambiguous_dates
 
         role, meaning = _infer_role_and_meaning(str(col), series, total_rows, is_date_like)
+        semantic_type = detect_semantic_type(str(col), series, total_rows)
 
         outlier_count = 0
         outlier_bounds = None
+        outlier_methods: dict[str, Any] = {}
         if pd.api.types.is_numeric_dtype(series) and not pd.api.types.is_bool_dtype(series):
-            outlier_count, outlier_bounds = _iqr_outliers(series)
+            outlier_methods = detect_outliers_multimethod(series)
+            outlier_count = int(outlier_methods.get("iqr_count", 0))
+            outlier_bounds = outlier_methods.get("bounds")
             total_outliers += outlier_count
 
         inconsistent_variants: list[list[str]] = []
@@ -220,6 +245,7 @@ def profile_dataset(df: pd.DataFrame, include_llm_summary: bool = True) -> dict[
             {
                 "column": str(col),
                 "dtype": str(series.dtype),
+                "semantic_type": semantic_type,
                 "inferred_role": role,
                 "meaning": meaning,
                 "missing_count": col_missing,
@@ -227,34 +253,29 @@ def profile_dataset(df: pd.DataFrame, include_llm_summary: bool = True) -> dict[
                 "unique_count": unique_count,
                 "outlier_count": outlier_count,
                 "outlier_bounds": outlier_bounds,
+                "outlier_methods": outlier_methods,
                 "inconsistent_categories": inconsistent_variants,
                 "invalid_dates_count": invalid_dates,
+                "ambiguous_dates_count": ambiguous_dates,
+                "inferred_date_format": inferred_date_format,
             }
         )
-
-    # Quality score (0-100)
-    completeness_penalty = min(40.0, missing_pct * 1.2)
-    uniqueness_penalty = min(20.0, duplicate_pct * 1.0)
-    validity_penalty = min(20.0, (total_invalid_dates / max(total_rows, 1)) * 100.0)
-    consistency_penalty = min(10.0, inconsistent_cat_cols * 3.0)
-    outlier_penalty = min(10.0, (total_outliers / max(total_cells, 1)) * 100.0)
-
-    quality_score = round(
-        max(0.0, 100.0 - completeness_penalty - uniqueness_penalty - validity_penalty - consistency_penalty - outlier_penalty),
-        1,
-    )
 
     profile: dict[str, Any] = {
         "rows": total_rows,
         "columns": total_cols,
+        "domain_info": domain_info,
         "missing_cells": missing_cells,
         "missing_pct": missing_pct,
         "duplicate_rows": duplicate_rows,
         "duplicate_pct": duplicate_pct,
+        "duplicate_summary": validation.get("duplicate_summary", {}),
         "total_outliers": total_outliers,
         "total_invalid_dates": total_invalid_dates,
+        "total_ambiguous_dates": total_ambiguous_dates,
         "inconsistent_category_columns": inconsistent_cat_cols,
-        "quality_score": quality_score,
+        "quality_score": validation["quality_score"],
+        "validation_before": validation,
         "column_profiles": column_profiles,
     }
 

@@ -85,6 +85,7 @@ class LLMClient:
         prompt: str,
         system_prompt: str | None = None,
         temperature: float = 0.1,
+        max_tokens: int | None = None,
     ) -> str:
         """Send a prompt to the LLM with retries and return plain text."""
         if self._client is None:
@@ -97,6 +98,8 @@ class LLMClient:
             messages.append({"role": "system", "content": system_prompt})
         messages.append({"role": "user", "content": prompt})
 
+        resolved_max_tokens = max_tokens if max_tokens is not None else int(os.getenv("LLM_MAX_TOKENS", "900"))
+
         last_exc: Exception | None = None
         for attempt in range(1, self.max_retries + 1):
             try:
@@ -104,6 +107,7 @@ class LLMClient:
                     model=self.model,
                     messages=messages,
                     temperature=temperature,
+                    max_tokens=resolved_max_tokens,
                 )
                 content = response.choices[0].message.content
                 return content or ""

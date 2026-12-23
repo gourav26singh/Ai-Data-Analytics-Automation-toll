@@ -5,7 +5,13 @@ import pandas as pd
 import streamlit as st
 
 from modules.brief import build_analysis_brief, suggest_problem_statements
-from modules.clean import CleaningStep, apply_cleaning_plan, propose_cleaning_plan
+from modules.clean import (
+    CleaningStep,
+    apply_cleaning_plan,
+    export_audit_log_csv,
+    export_audit_log_excel,
+    propose_cleaning_plan,
+)
 from modules.dashboard import (
     apply_chart_nl_command,
     apply_global_filters,
@@ -566,6 +572,12 @@ def set_database_tables(tables, label, signature):
     st.session_state.source_signature = signature
 
     first_table = next(iter(tables), None)
+    # Prefer the first real data table over metadata/Read_Me sheets
+    for tname, tdf in tables.items():
+        is_meta = any(tok in tname.lower() for tok in ("read_me", "readme", "notes", "info", "metadata"))
+        if not is_meta and tdf.shape[1] >= 2:
+            first_table = tname
+            break
     if first_table and st.session_state.selected_table not in tables:
         st.session_state.selected_table = first_table
 
@@ -606,9 +618,9 @@ def show_summary(df):
 def render_upload_source():
     uploaded_files = st.file_uploader(
         "Upload one or more data files",
-        type=["csv", "xlsx", "xls"],
+        type=["csv", "xlsx", "xls", "json"],
         accept_multiple_files=True,
-        help="Files are combined row-wise. A source_file column is added when you upload more than one file.",
+        help="CSV, Excel (all sheets), and JSON are supported.",
     )
 
     if not uploaded_files:
@@ -912,6 +924,10 @@ def render_page_ingest_and_profile():
             st.session_state.data_profile = profile_dataset(df)
 
     profile = st.session_state.data_profile
+    dom_info = profile.get("domain_info", {})
+    detected_domains = ", ".join(dom_info.get("detected_domains", ["General Dataset"]))
+    st.info(f"**Detected Domain(s):** {detected_domains}")
+
     m1, m2, m3, m4, m5 = st.columns(5)
     m1.metric("Quality Score", f"{profile['quality_score']}/100")
     m2.metric("Rows", f"{profile['rows']:,}")
@@ -928,12 +944,14 @@ def render_page_ingest_and_profile():
             {
                 "column": cp["column"],
                 "dtype": cp["dtype"],
+                "semantic_type": cp.get("semantic_type", cp["inferred_role"]),
                 "role": cp["inferred_role"],
                 "meaning": cp["meaning"],
                 "missing": f"{cp['missing_count']} ({cp['missing_pct']}%)",
                 "unique": cp["unique_count"],
                 "outliers": cp["outlier_count"],
                 "invalid_dates": cp["invalid_dates_count"],
+                "ambiguous_dates": cp.get("ambiguous_dates_count", 0),
                 "inconsistent_groups": len(cp["inconsistent_categories"]),
             }
             for cp in profile["column_profiles"]
@@ -1012,12 +1030,21 @@ def render_page_brief():
 
 
 def render_page_clean():
-    st.header("3. Clean Data (Approval-Gated)")
+    st.header("3. Clean Data (Universal 3-Tier Engine)")
     df = st.session_state.raw_df
     profile = st.session_state.data_profile
     if df is None or profile is None:
         st.warning("Load and profile a dataset on Page 1 first.")
         return
+
+    val_before = profile.get("validation_before", {})
+    with st.expander("Before Cleaning Snapshot", expanded=True):
+        bc1, bc2, bc3, bc4, bc5 = st.columns(5)
+        bc1.metric("Original Rows", f"{profile['rows']:,}")
+        bc2.metric("Original Cols", f"{profile['columns']:,}")
+        bc3.metric("Missing Values", f"{profile['missing_cells']:,}")
+        bc4.metric("Duplicate Rows", f"{profile['duplicate_rows']:,}")
+        bc5.metric("Initial Quality", f"{profile['quality_score']}/100")
 
     if st.button("Propose Cleaning Plan", type="primary") or st.session_state.proposed_plan is None:
         st.session_state.proposed_plan = propose_cleaning_plan(
@@ -1026,13 +1053,15 @@ def render_page_clean():
 
     plan: list[CleaningStep] = st.session_state.proposed_plan or []
     if not plan:
-        st.success("No cleaning issues detected! You can still proceed with the raw dataset.")
+        st.success("No cleaning issues detected in the current dataset.")
     else:
-        st.subheader("Proposed Cleaning Steps (Approve, Edit Method, or Reject)")
+        st.subheader("Proposed Cleaning Steps (Category A: Safe | Category B: Conditional | Category C: Manual Review)")
         updated_plan: list[CleaningStep] = []
         method_options = {
             "fill_missing_numeric": ["median", "mean", "zero", "drop_rows"],
             "fill_missing_text": ["unknown", "mode", "drop_rows"],
+            "parse_datetime": ["manual_review", "parse_dmy", "parse_mdy", "coerce_nat"],
+            "resolve_duplicate_pk": ["manual_review", "keep_first", "keep_latest", "merge_non_null", "remove_confirmed_exact"],
         }
         for idx, step in enumerate(plan):
             c1, c2, c3, c4 = st.columns([1, 2, 2, 4])
@@ -1040,6 +1069,7 @@ def render_page_clean():
                 approved = st.checkbox("Approve", value=step.approved, key=f"clean_app_{step.id}_{idx}")
             with c2:
                 st.markdown(f"**{step.action}**\n`{step.column}`")
+                st.caption(f"{step.tier} · {step.confidence}")
             with c3:
                 if step.action in method_options:
                     opts = method_options[step.action]
@@ -1061,40 +1091,93 @@ def render_page_clean():
         st.session_state.proposed_plan = updated_plan
 
         if st.button("Apply Approved Steps", type="primary"):
-            with st.spinner("Applying approved cleaning steps..."):
+            with st.spinner("Validating, applying approved steps, and re-validating..."):
                 cleaned_df, log = apply_cleaning_plan(df, updated_plan)
             st.session_state.cleaned_df = cleaned_df
             st.session_state.cleaning_log = log
             st.session_state.report = log
             st.session_state.ai_insights = None
             st.session_state.chat_results = []
-            st.success("Cleaning plan applied. Raw data remains untouched.")
+            st.success("Cleaning complete. Raw data remains untouched.")
 
     if st.session_state.cleaned_df is not None and st.session_state.cleaning_log is not None:
         log = st.session_state.cleaning_log
         st.divider()
-        st.subheader("Before vs. After")
-        b1, b2, b3, b4 = st.columns(4)
-        b1.metric("Rows", f"{log['rows_after']:,}", delta=log["rows_after"] - log["rows_before"])
-        b2.metric("Missing Cells", f"{log['missing_after']:,}", delta=log["missing_after"] - log["missing_before"])
-        b3.metric("Duplicates", f"{log['duplicates_after']:,}", delta=log["duplicates_after"] - log["duplicates_before"])
-        b4.metric("Outliers Flagged", f"{log['outliers_flagged']:,}")
+        st.subheader("After Cleaning & Validation Report")
+        b1, b2, b3, b4, b5 = st.columns(5)
+        b1.metric("Final Quality", f"{log['final_quality_score']}/100", delta=round(log["final_quality_score"] - log["original_quality_score"], 1))
+        b2.metric("Checks Passed", f"{log['validation_checks_passed_pct']}%")
+        b3.metric("Issues Resolved", f"{log['issues_resolved_pct']}%")
+        b4.metric("Rows Modified", f"{log.get('rows_modified', 0):,}")
+        b5.metric("Rows Removed", f"{log.get('rows_removed', 0):,}")
 
-        show_dataframe("Cleaned Data Preview", st.session_state.cleaned_df, "show_cleaned_dataset")
+        if log.get("is_100_percent_clean"):
+            st.success("All applicable validation checks passed with zero unresolved critical issues.")
+        else:
+            st.warning(
+                f"Dataset is NOT 100% clean: {len(log.get('unresolved_issues', []))} unresolved issue group(s) remain under the validation policy."
+            )
 
-        dl1, dl2 = st.columns(2)
+        t_prev, t_corr, t_unres, t_audit = st.tabs(
+            ["Cleaned vs Original", "Successfully Corrected", "Unresolved & Manual Review", "Audit Log"]
+        )
+        with t_prev:
+            show_dataframe("Cleaned Data Preview", st.session_state.cleaned_df, "show_cleaned_dataset")
+            show_dataframe("Original Data Preview", df, "show_orig_compare")
+        with t_corr:
+            st.json(log.get("steps", []))
+        with t_unres:
+            st.markdown("**Unresolved Issues (Post-Cleaning Validation)**")
+            unres_rows = [
+                {k: (json.dumps(v, default=str) if isinstance(v, (list, dict)) else v) for k, v in item.items()}
+                for item in log.get("unresolved_issues", [])
+            ]
+            st.dataframe(unres_rows, use_container_width=True)
+            st.markdown("**Records / Rules Requiring Manual Review**")
+            rev_rows = [
+                {k: (json.dumps(v, default=str) if isinstance(v, (list, dict)) else v) for k, v in item.items()}
+                for item in log.get("manual_review_items", [])
+            ]
+            st.dataframe(rev_rows, use_container_width=True)
+        with t_audit:
+            st.caption(f"Total recorded audit entries: {log.get('audit_log_count', len(log.get('audit_log', []))):,}")
+            audit_df = pd.DataFrame(log.get("audit_log", [])[:1000])
+            st.dataframe(audit_df, use_container_width=True)
+
+        dl1, dl2, dl3, dl4, dl5 = st.columns(5)
         with dl1:
             st.download_button(
-                "Download Cleaned Data (CSV)",
+                "Cleaned CSV",
                 data=st.session_state.cleaned_df.to_csv(index=False),
                 file_name="cleaned_data.csv",
                 mime="text/csv",
             )
         with dl2:
             st.download_button(
-                "Download Replayable Cleaning Plan (JSON)",
-                data=json.dumps(log["replayable_plan"], indent=2),
-                file_name="cleaning_plan.json",
+                "Cleaned Excel",
+                data=export_to_excel_bytes({"cleaned_data": st.session_state.cleaned_df}),
+                file_name="cleaned_data.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
+        with dl3:
+            st.download_button(
+                "Audit Log (CSV)",
+                data=export_audit_log_csv(log),
+                file_name="cleaning_audit_log.csv",
+                mime="text/csv",
+            )
+        with dl4:
+            st.download_button(
+                "Audit Log (Excel)",
+                data=export_audit_log_excel(log),
+                file_name="cleaning_audit_log.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
+        with dl5:
+            st.download_button(
+                "Audit Report (JSON)",
+                data=json.dumps({k: v for k, v in log.items() if k != "validation_after"}, indent=2, default=str),
+                file_name="cleaning_audit_report.json",
                 mime="application/json",
             )
 
@@ -1268,8 +1351,15 @@ def render_page_eda():
             selected_ids.append(rec["id"])
 
     if st.button("Run Selected EDA Analyses", type="primary"):
-        with st.spinner("Computing EDA on full dataset..."):
-            st.session_state.eda_results = run_eda_analyses(active_df, selected_ids)
+        if not selected_ids:
+            st.warning(
+                "No EDA analyses selected or available for the active table/sheet "
+                "(for example, a 'Read_Me' sheet with no numeric/categorical metrics). "
+                "Please select a data table on Page 1 or check at least one analysis."
+            )
+        else:
+            with st.spinner("Computing EDA on full dataset..."):
+                st.session_state.eda_results = run_eda_analyses(active_df, selected_ids)
 
     for idx, res in enumerate(st.session_state.eda_results):
         st.subheader(res["title"])

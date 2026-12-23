@@ -10,7 +10,23 @@ import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 
+from modules.llm import _is_pii_column
 
+
+def _eda_categorical_columns(df: pd.DataFrame, num_cols: list[str], dt_cols: list[str]) -> list[str]:
+    """Return meaningful grouping/segment columns, excluding IDs, PII, and high-cardinality keys."""
+    n = max(len(df), 1)
+    cats: list[str] = []
+    for c in df.columns:
+        if c in num_cols or c in dt_cols or str(c).endswith("_is_outlier"):
+            continue
+        if _is_pii_column(str(c)):
+            continue
+        nunique = int(df[c].nunique(dropna=True))
+        if nunique > 50 or nunique < 2:
+            continue
+        cats.append(str(c))
+    return cats
 def _find_rfm_columns(df: pd.DataFrame) -> tuple[str, str, str] | None:
     """Check if dataset has (entity_id, date, monetary) columns suitable for RFM."""
     dt_cols = df.select_dtypes(include=["datetime", "datetimetz"]).columns.tolist()
@@ -44,7 +60,7 @@ def recommend_eda_analyses(
     """Recommend applicable EDA analyses based on available column types."""
     num_cols = [c for c in df.select_dtypes(include="number").columns if not c.endswith("_is_outlier")]
     dt_cols = df.select_dtypes(include=["datetime", "datetimetz"]).columns.tolist()
-    cat_cols = [c for c in df.columns if c not in num_cols and c not in dt_cols and not c.endswith("_is_outlier")]
+    cat_cols = _eda_categorical_columns(df, num_cols, dt_cols)
 
     recs: list[dict[str, Any]] = []
 
@@ -54,6 +70,13 @@ def recommend_eda_analyses(
             "label": "Univariate Distribution",
             "recommended": True,
             "reason": f"Inspect distribution and spread of `{num_cols[0]}`.",
+        })
+    elif cat_cols:
+        recs.append({
+            "id": "categorical_freq",
+            "label": "Category Frequency Distribution",
+            "recommended": True,
+            "reason": f"Inspect top value counts in `{cat_cols[0]}`.",
         })
     if cat_cols and num_cols:
         recs.append({
@@ -132,7 +155,7 @@ def run_eda_analyses(df: pd.DataFrame, selected_ids: list[str]) -> list[dict[str
     """Run selected EDA analyses on the full dataset, returning chart, key_numbers, and one_line_meaning."""
     num_cols = [c for c in df.select_dtypes(include="number").columns if not c.endswith("_is_outlier")]
     dt_cols = df.select_dtypes(include=["datetime", "datetimetz"]).columns.tolist()
-    cat_cols = [c for c in df.columns if c not in num_cols and c not in dt_cols and not c.endswith("_is_outlier")]
+    cat_cols = _eda_categorical_columns(df, num_cols, dt_cols)
 
     results: list[dict[str, Any]] = []
 
@@ -140,7 +163,18 @@ def run_eda_analyses(df: pd.DataFrame, selected_ids: list[str]) -> list[dict[str
         if analysis_id == "univariate" and num_cols:
             col = num_cols[0]
             s = df[col].dropna()
-            fig = px.histogram(df, x=col, title=f"Distribution of {col}", template="plotly_dark")
+            plot_df = df
+            hist_title = f"Distribution of {col}"
+            if len(s) >= 20:
+                p01, p99 = float(s.quantile(0.01)), float(s.quantile(0.99))
+                span = max(abs(p99 - p01), 1.0)
+                if (p99 > 0 and float(s.max()) > p99 * 5) or float(s.min()) < p01 - 5 * span:
+                    in_range = (df[col] >= p01) & (df[col] <= p99)
+                    hidden_cnt = int((df[col].notna() & ~in_range).sum())
+                    plot_df = df.loc[in_range]
+                    hist_title = f"Distribution of {col} (1st–99th pct; {hidden_cnt} extreme outlier(s) hidden for readability)"
+
+            fig = px.histogram(plot_df, x=col, nbins=35, title=hist_title, template="plotly_dark")
             key_nums = {
                 "column": col,
                 "count": int(len(s)),
@@ -157,6 +191,25 @@ def run_eda_analyses(df: pd.DataFrame, selected_ids: list[str]) -> list[dict[str
                 "chart": fig,
                 "key_numbers": key_nums,
                 "one_line_meaning": f"`{col}` has median {key_nums['median']:,.2f} and mean {key_nums['mean']:,.2f} ({skew_note}).",
+            })
+
+        elif analysis_id == "categorical_freq" and cat_cols:
+            dim = cat_cols[0]
+            vc = df[dim].astype(str).value_counts().head(15).reset_index()
+            vc.columns = [dim, "count"]
+            fig = px.bar(vc, x=dim, y="count", title=f"Top {dim} Frequencies", template="plotly_dark")
+            key_nums = {
+                "column": dim,
+                "unique_values": int(df[dim].nunique(dropna=True)),
+                "top_value": str(vc.iloc[0][dim]) if not vc.empty else "",
+                "top_count": int(vc.iloc[0]["count"]) if not vc.empty else 0,
+            }
+            results.append({
+                "id": "categorical_freq",
+                "title": f"Category Frequency: {dim}",
+                "chart": fig,
+                "key_numbers": key_nums,
+                "one_line_meaning": f"`{key_nums['top_value']}` is the most frequent `{dim}` ({key_nums['top_count']:,} records).",
             })
 
         elif analysis_id == "segmentation" and cat_cols and num_cols:

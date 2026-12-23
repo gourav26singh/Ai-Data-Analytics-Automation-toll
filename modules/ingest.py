@@ -76,6 +76,18 @@ def load_csv(file: Any) -> pd.DataFrame:
     return pd.read_csv(file)
 
 
+def load_json(file: Any) -> pd.DataFrame:
+    """Load a JSON file-like object or path into a DataFrame."""
+    if hasattr(file, "seek"):
+        file.seek(0)
+    try:
+        return pd.read_json(file)
+    except ValueError:
+        if hasattr(file, "seek"):
+            file.seek(0)
+        return pd.read_json(file, lines=True)
+
+
 def load_excel(file: Any) -> pd.DataFrame:
     """Load the first sheet of an Excel file-like object or path into a DataFrame."""
     if hasattr(file, "seek"):
@@ -97,6 +109,9 @@ def load_uploaded_file(file: Any) -> pd.DataFrame:
 
     if name.endswith(".csv"):
         return load_csv(file)
+
+    if name.endswith(".json"):
+        return load_json(file)
 
     if name.endswith((".xlsx", ".xls")):
         return load_excel(file)
@@ -132,6 +147,8 @@ def load_uploaded_tables(files: list[Any]) -> dict[str, pd.DataFrame]:
         lower = name.lower()
         if lower.endswith(".csv"):
             tables[name] = load_csv(file)
+        elif lower.endswith(".json"):
+            tables[name] = load_json(file)
         elif lower.endswith((".xlsx", ".xls")):
             sheets = load_excel_sheets(file)
             for sheet_name, frame in sheets.items():
